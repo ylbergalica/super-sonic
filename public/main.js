@@ -4,10 +4,11 @@
 const FALLBACK_CONFIG = {
   waveSpeed: 150,
   maxAge: 7.0,
-  defaults: { mach: 0.5, rate: 15, mode: 'h', trails: true, paused: true, sound: true },
+  defaults: { mach: 0.5, rate: 15, reach: 1050, mode: 'h', trails: true, paused: true, sound: true },
   limits: {
-    mach: { min: 0.3, max: 2.6, step: 0.01 },
-    rate: { min: 2, max: 45, step: 1 }
+    mach: { min: 0, max: 2.6, step: 0.01 },
+    rate: { min: 2, max: 45, step: 1 },
+    reach: { min: 200, max: 2500, step: 50 }
   }
 };
 
@@ -27,6 +28,7 @@ function start(config){
   const readout=document.getElementById('readout');
   const machSlider=document.getElementById('mach'), machVal=document.getElementById('machval');
   const rateSlider=document.getElementById('rate'), rateVal=document.getElementById('rateval');
+  const reachSlider=document.getElementById('reach'), reachVal=document.getElementById('reachval');
   const playBtn=document.getElementById('play'), soundBtn=document.getElementById('sound');
   const axisBtn=document.getElementById('axis'), trailsBtn=document.getElementById('trails');
   const resetBtn=document.getElementById('reset');
@@ -34,11 +36,14 @@ function start(config){
   // apply server-provided limits + defaults to the controls
   machSlider.min=config.limits.mach.min; machSlider.max=config.limits.mach.max; machSlider.step=config.limits.mach.step;
   rateSlider.min=config.limits.rate.min; rateSlider.max=config.limits.rate.max; rateSlider.step=config.limits.rate.step;
+  reachSlider.min=config.limits.reach.min; reachSlider.max=config.limits.reach.max; reachSlider.step=config.limits.reach.step;
   machSlider.value=config.defaults.mach;
   rateSlider.value=config.defaults.rate;
+  reachSlider.value=config.defaults.reach;
 
   const WAVE_SPEED=config.waveSpeed;   // px/s — ring expansion speed
-  const MAX_AGE=config.maxAge;         // s before a ring is culled
+  let reach=parseInt(reachSlider.value);  // px — max radius a wavefront reaches before culling
+  let maxAge=reach/WAVE_SPEED;            // s before a ring is culled (derived from reach)
   let mach=parseFloat(machSlider.value);
   let rate=parseInt(rateSlider.value);     // circles per second
   let emitInterval=1/rate;
@@ -143,7 +148,7 @@ function start(config){
       }
     }
 
-    wavefronts=wavefronts.filter(w=>simTime-w.tEmit<MAX_AGE);
+    wavefronts=wavefronts.filter(w=>simTime-w.tEmit<maxAge);
 
     for(const w of wavefronts){
       if(w.arrived) continue;
@@ -170,7 +175,7 @@ function start(config){
     ctx.stroke(); ctx.setLineDash([]);
 
     for(const w of wavefronts){
-      const age=simTime-w.tEmit, rad=WAVE_SPEED*age, fade=Math.max(0,1-age/MAX_AGE);
+      const age=simTime-w.tEmit, rad=WAVE_SPEED*age, fade=Math.max(0,1-age/maxAge);
       ctx.beginPath(); ctx.arc(w.x,w.y,rad,0,Math.PI*2);
       ctx.strokeStyle=`rgba(63,214,196,${0.06+0.30*fade})`; ctx.lineWidth=1.2; ctx.stroke();
     }
@@ -247,6 +252,9 @@ function start(config){
   rateSlider.addEventListener('input',()=>{
     rate=parseInt(rateSlider.value); emitInterval=1/rate; rateVal.textContent=rate+'/s';
   });
+  reachSlider.addEventListener('input',()=>{
+    reach=parseInt(reachSlider.value); maxAge=reach/WAVE_SPEED; reachVal.textContent=reach+'px';
+  });
   const ICON={
     play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
     pause:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>',
@@ -318,11 +326,13 @@ function start(config){
 
   makeEditable(machVal, machSlider);
   makeEditable(rateVal, rateSlider);
+  makeEditable(reachVal, reachSlider);
   updatePlayIcon(); updateSoundIcon();
 
   resize(); reset();
   machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
   rateVal.textContent=rate+'/s';
+  reachVal.textContent=reach+'px';
   requestAnimationFrame(frame);
 }
 

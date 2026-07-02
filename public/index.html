@@ -25,13 +25,18 @@
 <div class="controls">
   <div class="srow">
     <label>Mach</label>
-    <input id="mach" type="range" min="0.30" max="2.60" step="0.01" value="0.70">
-    <span class="sval" id="machval">0.70</span>
+    <input id="mach" type="range" min="0" max="2.60" step="0.01" value="0.50">
+    <span class="sval" id="machval">0.50</span>
   </div>
   <div class="srow">
     <label>Spawn</label>
     <input id="rate" type="range" min="2" max="45" step="1" value="15">
     <span class="sval" id="rateval">15/s</span>
+  </div>
+  <div class="srow">
+    <label>Reach</label>
+    <input id="reach" type="range" min="200" max="2500" step="50" value="1050">
+    <span class="sval" id="reachval">1050px</span>
   </div>
   <div class="btnrow">
     <button id="axis">Axis: Horiz</button>
