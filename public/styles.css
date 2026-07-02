@@ -38,6 +38,13 @@ canvas.grabbing{cursor:grabbing}
 .srow label{font-size:10px;letter-spacing:.13em;text-transform:uppercase;white-space:nowrap;color:var(--text);min-width:7.5ch}
 .sval{font-size:16px;font-weight:600;color:var(--textbright);min-width:5ch;text-align:right}
 .sval.sup{color:var(--boom)}
+.sval.editable{cursor:text;border-bottom:1px dashed var(--calmdim)}
+.sval.editable:hover{color:var(--calm)}
+.sval-edit{
+  font-family:inherit;font-size:16px;font-weight:600;color:var(--textbright);
+  background:var(--ink);border:1px solid var(--calm);border-radius:4px;
+  width:5ch;text-align:right;padding:1px 4px;outline:none;
+}
 input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:3px;border-radius:2px;outline:none}
 #mach{background:linear-gradient(90deg,var(--calmdim) 0 38.5%,var(--boom) 38.5% 100%)}
 #rate{background:var(--calmdim)}

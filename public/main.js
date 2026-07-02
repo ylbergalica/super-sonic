@@ -210,6 +210,36 @@ function start(config){
       `<div><span class="k">arrivals </span><span class="v">${arrivals}</span></div>`;
   }
 
+  // Click a readout number to type an exact value. Commits on Enter/blur,
+  // cancels on Escape, and clamps to the slider's own min/max.
+  function makeEditable(display, slider){
+    display.classList.add('editable');
+    display.addEventListener('click',()=>{
+      if(display.querySelector('input')) return;
+      const prev=display.textContent;
+      const input=document.createElement('input');
+      input.type='text'; input.inputMode='decimal'; input.className='sval-edit';
+      input.value=slider.value;
+      display.textContent=''; display.appendChild(input);
+      input.focus(); input.select();
+      let done=false;
+      const commit=()=>{
+        if(done) return; done=true;
+        let v=parseFloat(input.value);
+        const min=parseFloat(slider.min), max=parseFloat(slider.max);
+        if(isNaN(v)){ display.textContent=prev; return; }
+        v=Math.min(max,Math.max(min,v));
+        slider.value=v;
+        slider.dispatchEvent(new Event('input',{bubbles:true}));  // repaints the label
+      };
+      input.addEventListener('blur',commit);
+      input.addEventListener('keydown',(e)=>{
+        if(e.key==='Enter'){ e.preventDefault(); input.blur(); }
+        else if(e.key==='Escape'){ e.preventDefault(); done=true; display.textContent=prev; }
+      });
+    });
+  }
+
   machSlider.addEventListener('input',()=>{
     mach=parseFloat(machSlider.value);
     machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
@@ -261,6 +291,9 @@ function start(config){
   // reflect initial control state
   trailsBtn.textContent='Trails: '+(trailsOn?'on':'off'); trailsBtn.classList.toggle('on',trailsOn);
   axisBtn.textContent='Axis: '+(mode==='h'?'Horiz':'Vert');
+
+  makeEditable(machVal, machSlider);
+  makeEditable(rateVal, rateSlider);
 
   resize(); reset();
   machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
