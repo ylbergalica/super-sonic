@@ -56,7 +56,6 @@ function start(config){
   let source={x:0,y:0}, listener={x:0,y:0}, dir={x:1,y:0};
   let wavefronts=[], lastEmit=0, simTime=0;
   let listenerCustom=false, dragging=false;
-  let recentHits=[];                 // arrival timestamps — DISPLAY METER ONLY, does not drive sound
 
   function resize(){
     DPR=Math.min(window.devicePixelRatio||1,2);
@@ -82,78 +81,71 @@ function start(config){
   }
 
   function reset(){
-    wavefronts=[]; recentHits=[]; simTime=0; lastEmit=0;
+    wavefronts=[]; simTime=0; lastEmit=0;
     if(mode==='h'){ dir={x:1,y:0}; source.x=W*0.05; source.y=H*0.40; }
     else          { dir={x:0,y:1}; source.x=W*0.44; source.y=H*0.05; }
     placeListener();
   }
 
-  // ---- audio: every wavefront that reaches the listener fires ONE identical
-  // impulse into a shared bus. Overlapping impulses SUM in the graph on their own —
-  // that summation IS the loudness. Nothing is keyed to a "boom" condition; a pile-up
-  // is just many identical pings landing at once. The bus ends in a tanh soft-clip so
-  // a dense sum saturates into a loud, full crack instead of harsh digital clipping
-  // (the audio analog of the shock steepening rather than growing without bound).
-  let actx=null, bus=null, shaper=null, master=null, pingBuf=null;
-
-  function makeTanhCurve(drive){
-    const n=1024, c=new Float32Array(n);
-    for(let i=0;i<n;i++){ const x=i/(n-1)*2-1; c[i]=Math.tanh(drive*x); }
-    return c;
-  }
-  // One wavefront's contribution — identical every time so coincident copies
-  // reinforce. Three selectable "voices" shape that single impulse differently.
-  function makePingBuffer(kind){
-    const sr=actx.sampleRate;
-    if(kind==='crack'){
-      const dur=0.12, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
-      for(let i=0;i<n;i++){
-        const x=i/sr;
-        const noise=(Math.random()*2-1)*Math.exp(-x*70);          // snappy noise burst
-        const tone=Math.sin(2*Math.PI*430*x)*Math.exp(-x*48);     // bright tone
-        const click=i<sr*0.002 ? (1-i/(sr*0.002)) : 0;            // very sharp attack
-        d[i]=0.45*noise+0.5*tone+0.6*click;
-      }
-      return b;
-    }
-    if(kind==='thud'){
-      const dur=0.30, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
-      for(let i=0;i<n;i++){
-        const x=i/sr;
-        const body=Math.sin(2*Math.PI*62*x)*Math.exp(-x*11);      // deep low body
-        const sub=Math.sin(2*Math.PI*38*x)*Math.exp(-x*8)*0.6;    // sub reinforcement
-        d[i]=0.85*body+sub;
-      }
-      return b;
-    }
-    // 'boom' (default): sharp click transient + short low-freq body.
-    const dur=0.18, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
-    for(let i=0;i<n;i++){
-      const x=i/sr;
-      const body=Math.sin(2*Math.PI*110*x)*Math.exp(-x*20);        // low thump
-      const ring=Math.sin(2*Math.PI*260*x)*Math.exp(-x*32)*0.5;    // a little body
-      const click=i<sr*0.003 ? (1-i/(sr*0.003))*0.7 : 0;           // attack transient
-      d[i]=0.6*body+ring+click;
-    }
-    return b;
-  }
-  function ensureAudio(){
-    if(!actx){
-      actx=new (window.AudioContext||window.webkitAudioContext)();
-      bus=actx.createGain();     bus.gain.value=1.0;      // pings sum here
-      shaper=actx.createWaveShaper(); shaper.curve=makeTanhCurve(1.1); shaper.oversample='4x';
-      master=actx.createGain();  master.gain.value=1.6;   // loud makeup after saturation
-      bus.connect(shaper); shaper.connect(master); master.connect(actx.destination);
-      pingBuf=makePingBuffer(soundKind);
-    }
+  // ---- audio: the listener hears the actual pressure field of the moving
+  // source, reconstructed by an AudioWorklet directly from the exact retarded-
+  // time solution of the wave equation (see retarded-worklet.js). Nothing keys
+  // off a "boom" condition and no Mach-angle formula is used: the boom emerges
+  // because the convective amplification 1/|1 - M_r| blows up at the cone, and
+  // because a supersonic source arrives along two retarded times at once. We
+  // only feed the worklet raw geometry — source-to-listener vector, velocity,
+  // wave speed — and it does the physics per audio sample.
+  let actx=null, node=null, master=null, audioReady=false;
+  const VOICES={
+    thud:  {noiseMix:0.35, toneHz:70},
+    boom:  {noiseMix:0.60, toneHz:130},
+    crack: {noiseMix:0.85, toneHz:320}
+  };
+  async function ensureAudio(){
+    if(audioReady){ if(actx.state==='suspended') actx.resume(); return; }
+    if(actx) return;                                   // init already in flight
+    actx=new (window.AudioContext||window.webkitAudioContext)();
+    await actx.audioWorklet.addModule('/retarded-worklet.js');
+    node=new AudioWorkletNode(actx,'retarded-field');
+    master=actx.createGain();
+    node.connect(master); master.connect(actx.destination);
+    audioReady=true;
+    applyMute(); sendVoice(); sendGeo();
     if(actx.state==='suspended') actx.resume();
   }
-  function ping(){
-    if(!soundOn||!actx) return;
-    const src=actx.createBufferSource(); src.buffer=pingBuf;
-    const g=actx.createGain(); g.gain.value=0.09;   // one wave alone = soft; overlap builds loudness
-    src.connect(g); g.connect(bus);
-    src.start(actx.currentTime+0.004);
+  // The worklet always synthesises; the sound toggle just mutes the output.
+  function applyMute(){ if(audioReady) master.gain.value = soundOn ? 0.9 : 0; }
+  // Push current geometry to the worklet. Velocity is zero while paused so the
+  // listener just hears the source sitting still (steady, delayed tone).
+  function sendGeo(){
+    if(!audioReady) return;
+    const speed=playing?mach*WAVE_SPEED:0;
+    node.port.postMessage({type:'geo',
+      rx:listener.x-source.x, ry:listener.y-source.y,
+      vx:dir.x*speed, vy:dir.y*speed, c:WAVE_SPEED});
+  }
+  function sendVoice(){
+    if(!audioReady) return;
+    const v=VOICES[soundKind]||VOICES.boom;
+    node.port.postMessage({type:'voice', noiseMix:v.noiseMix, toneHz:v.toneHz});
+  }
+
+  // Diagnostics for the readout: the same retarded-time solve the worklet runs,
+  // so the UI can show the boom emerging (amplification spiking, the root count
+  // splitting to the N-wave, the silent zone ahead of the cone).
+  function fieldAt(){
+    const rx=listener.x-source.x, ry=listener.y-source.y;
+    const speed=playing?mach*WAVE_SPEED:0;
+    const vx=dir.x*speed, vy=dir.y*speed, c=WAVE_SPEED;
+    const a=vx*vx+vy*vy-c*c, b=2*(rx*vx+ry*vy), k=rx*rx+ry*ry;
+    const roots=[];
+    if(Math.abs(a)<1e-6){ if(Math.abs(b)>1e-9){ const d=-k/b; if(d>0) roots.push(d); } }
+    else { const disc=b*b-4*a*k; if(disc>=0){ const s=Math.sqrt(disc);
+      const d1=(-b-s)/(2*a), d2=(-b+s)/(2*a); if(d1>0)roots.push(d1); if(d2>0)roots.push(d2); } }
+    let amp=0;
+    for(const d of roots){ const wx=rx+vx*d, wy=ry+vy*d, wl=Math.hypot(wx,wy)||1e-6;
+      const Mr=(vx*wx+vy*wy)/(c*wl); const f=1/Math.max(Math.abs(1-Mr),0.03); if(f>amp)amp=f; }
+    return {roots:roots.length, amp};
   }
 
   let lastT=performance.now();
@@ -182,14 +174,11 @@ function start(config){
 
     wavefronts=wavefronts.filter(w=>simTime-w.tEmit<maxAge);
 
-    for(const w of wavefronts){
-      if(w.arrived) continue;
-      const rad=WAVE_SPEED*(simTime-w.tEmit);
-      const dist=Math.hypot(listener.x-w.x,listener.y-w.y);
-      if(rad>=dist){ w.arrived=true; ping(); recentHits.push(simTime); }
-    }
-    // display meter only: how many waves have arrived in the last 120 ms
-    recentHits=recentHits.filter(t=>simTime-t<0.12);
+    // Rings are now purely a visualization of where wavefronts were emitted; the
+    // audio comes entirely from the worklet's field solution. Feed it fresh
+    // geometry every frame so listener drags and Mach changes take effect (and
+    // so it re-syncs the exactly-integrated source position).
+    sendGeo();
 
     draw();
     requestAnimationFrame(frame);
@@ -256,16 +245,21 @@ function start(config){
     let coneLine = supersonic
       ? `<div><span class="k">mach angle </span><span class="v">${(Math.asin(1/mach)*180/Math.PI).toFixed(1)}°</span></div>`
       : `<div><span class="k">mach angle </span><span class="v">— none —</span></div>`;
-    const pile = recentHits.length;
-    const arrivals = pile ? `${pile}/120ms` : '—';
+    // Live field readout: amplification is the boom emerging; roots==2 is the
+    // N-wave; roots==0 while supersonic is the silent zone ahead of the cone.
+    const {roots, amp} = fieldAt();
+    const gainStr = amp>0 ? `${amp.toFixed(1)}×` : '—';
+    const arrivalStr = supersonic && roots===0 ? 'silent zone'
+      : roots===2 ? '2 (N-wave)'
+      : roots===1 ? '1' : '—';
     readout.innerHTML=
       `<div class="regime ${cls}">${regime}</div>`+
       `<div><span class="k">source  </span><span class="v">${(mach*WAVE_SPEED).toFixed(0)} px/s</span></div>`+
       `<div><span class="k">waves   </span><span class="v">${WAVE_SPEED} px/s</span></div>`+
       `<div><span class="k">spawn   </span><span class="v">${rate}/s</span></div>`+
       coneLine+
-      `<div><span class="k">rings    </span><span class="v">${wavefronts.length}</span></div>`+
-      `<div><span class="k">arrivals </span><span class="v">${arrivals}</span></div>`;
+      `<div><span class="k">amplify </span><span class="v">${gainStr}</span></div>`+
+      `<div><span class="k">retarded </span><span class="v">${arrivalStr}</span></div>`;
   }
 
   // Click a readout number to type an exact value. Commits on Enter/blur,
@@ -328,13 +322,13 @@ function start(config){
     playing=!playing; if(playing && soundOn) ensureAudio(); updatePlayIcon();
   });
   soundBtn.addEventListener('click',()=>{
-    soundOn=!soundOn; if(soundOn) ensureAudio(); updateSoundIcon();
+    soundOn=!soundOn; if(soundOn) ensureAudio(); applyMute(); updateSoundIcon();
   });
   voiceBtns.forEach(btn=>{
     btn.addEventListener('click',()=>{
       soundKind=btn.dataset.sound;
       voiceBtns.forEach(b=>b.classList.toggle('on',b===btn));
-      if(actx) pingBuf=makePingBuffer(soundKind);   // swap the live voice
+      sendVoice();                                  // retune the live source timbre
     });
   });
   axisBtn.addEventListener('click',()=>{
