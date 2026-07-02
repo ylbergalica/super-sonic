@@ -1,0 +1,271 @@
+// Mach Scope client. Physics constants come from the server (/api/config); if
+// that request fails we fall back to these baked-in defaults so the sim still
+// runs fully offline.
+const FALLBACK_CONFIG = {
+  waveSpeed: 150,
+  maxAge: 7.0,
+  defaults: { mach: 0.7, rate: 15, mode: 'h', trails: true },
+  limits: {
+    mach: { min: 0.3, max: 2.6, step: 0.01 },
+    rate: { min: 2, max: 45, step: 1 }
+  }
+};
+
+async function loadConfig(){
+  try{
+    const res = await fetch('/api/config', { cache: 'no-store' });
+    if(!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  }catch(err){
+    console.warn('Config fetch failed, using fallback defaults.', err);
+    return FALLBACK_CONFIG;
+  }
+}
+
+function start(config){
+  const canvas=document.getElementById('c'), ctx=canvas.getContext('2d');
+  const readout=document.getElementById('readout');
+  const machSlider=document.getElementById('mach'), machVal=document.getElementById('machval');
+  const rateSlider=document.getElementById('rate'), rateVal=document.getElementById('rateval');
+  const playBtn=document.getElementById('play'), soundBtn=document.getElementById('sound');
+  const axisBtn=document.getElementById('axis'), trailsBtn=document.getElementById('trails');
+  const resetBtn=document.getElementById('reset');
+
+  // apply server-provided limits + defaults to the controls
+  machSlider.min=config.limits.mach.min; machSlider.max=config.limits.mach.max; machSlider.step=config.limits.mach.step;
+  rateSlider.min=config.limits.rate.min; rateSlider.max=config.limits.rate.max; rateSlider.step=config.limits.rate.step;
+  machSlider.value=config.defaults.mach;
+  rateSlider.value=config.defaults.rate;
+
+  const WAVE_SPEED=config.waveSpeed;   // px/s — ring expansion speed
+  const MAX_AGE=config.maxAge;         // s before a ring is culled
+  let mach=parseFloat(machSlider.value);
+  let rate=parseInt(rateSlider.value);     // circles per second
+  let emitInterval=1/rate;
+  let mode=config.defaults.mode;           // 'h' horizontal, 'v' vertical
+  let playing=true, soundOn=false, trailsOn=config.defaults.trails;
+
+  let W=0,H=0,DPR=1;
+  let source={x:0,y:0}, listener={x:0,y:0}, dir={x:1,y:0};
+  let wavefronts=[], lastEmit=0, simTime=0;
+  let listenerCustom=false, dragging=false;
+  let recentHits=[];                 // arrival timestamps — DISPLAY METER ONLY, does not drive sound
+
+  function resize(){
+    DPR=Math.min(window.devicePixelRatio||1,2);
+    const r=canvas.getBoundingClientRect();
+    W=r.width; H=r.height;
+    canvas.width=Math.round(W*DPR); canvas.height=Math.round(H*DPR);
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    placeListener();
+  }
+  window.addEventListener('resize',resize);
+
+  function placeListener(){
+    if(listenerCustom){                                // user placed it — keep, just clamp on screen
+      listener.x=Math.max(0,Math.min(W,listener.x));
+      listener.y=Math.max(0,Math.min(H,listener.y));
+      return;
+    }
+    if(mode==='h'){
+      listener.x=W*0.72; listener.y=H*0.40+H*0.20;   // ahead + offset below path
+    }else{
+      listener.x=W*0.44+W*0.20; listener.y=H*0.72;    // ahead + offset to side
+    }
+  }
+
+  function reset(){
+    wavefronts=[]; recentHits=[]; simTime=0; lastEmit=0;
+    if(mode==='h'){ dir={x:1,y:0}; source.x=W*0.05; source.y=H*0.40; }
+    else          { dir={x:0,y:1}; source.x=W*0.44; source.y=H*0.05; }
+    placeListener();
+  }
+
+  // ---- audio: every wavefront that reaches the listener fires ONE identical
+  // impulse into a shared bus. Overlapping impulses SUM in the graph on their own —
+  // that summation IS the loudness. Nothing is keyed to a "boom" condition; a pile-up
+  // is just many identical pings landing at once. The bus ends in a tanh soft-clip so
+  // a dense sum saturates into a loud, full crack instead of harsh digital clipping
+  // (the audio analog of the shock steepening rather than growing without bound).
+  let actx=null, bus=null, shaper=null, master=null, pingBuf=null;
+
+  function makeTanhCurve(drive){
+    const n=1024, c=new Float32Array(n);
+    for(let i=0;i<n;i++){ const x=i/(n-1)*2-1; c[i]=Math.tanh(drive*x); }
+    return c;
+  }
+  function makePingBuffer(){
+    // One wavefront's contribution: a sharp click transient + a short low-freq body.
+    // Identical every time, so coincident copies reinforce.
+    const sr=actx.sampleRate, dur=0.18, n=Math.ceil(sr*dur);
+    const b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
+    for(let i=0;i<n;i++){
+      const x=i/sr;
+      const body=Math.sin(2*Math.PI*110*x)*Math.exp(-x*20);        // low thump
+      const ring=Math.sin(2*Math.PI*260*x)*Math.exp(-x*32)*0.5;    // a little body
+      const click=i<sr*0.003 ? (1-i/(sr*0.003))*0.7 : 0;           // attack transient
+      d[i]=0.6*body+ring+click;
+    }
+    return b;
+  }
+  function ensureAudio(){
+    if(!actx){
+      actx=new (window.AudioContext||window.webkitAudioContext)();
+      bus=actx.createGain();     bus.gain.value=1.0;      // pings sum here
+      shaper=actx.createWaveShaper(); shaper.curve=makeTanhCurve(1.1); shaper.oversample='4x';
+      master=actx.createGain();  master.gain.value=1.6;   // loud makeup after saturation
+      bus.connect(shaper); shaper.connect(master); master.connect(actx.destination);
+      pingBuf=makePingBuffer();
+    }
+    if(actx.state==='suspended') actx.resume();
+  }
+  function ping(){
+    if(!soundOn||!actx) return;
+    const src=actx.createBufferSource(); src.buffer=pingBuf;
+    const g=actx.createGain(); g.gain.value=0.09;   // one wave alone = soft; overlap builds loudness
+    src.connect(g); g.connect(bus);
+    src.start(actx.currentTime+0.004);
+  }
+
+  let lastT=performance.now();
+  function frame(now){
+    let dt=(now-lastT)/1000; lastT=now;
+    if(dt>0.05) dt=0.05;
+
+    if(playing){
+      simTime+=dt;
+      const sourceSpeed=mach*WAVE_SPEED;
+      source.x+=dir.x*sourceSpeed*dt; source.y+=dir.y*sourceSpeed*dt;
+      if(source.x>W*1.05 || source.y>H*1.05) reset();
+      while(simTime-lastEmit>=emitInterval){
+        lastEmit+=emitInterval;
+        wavefronts.push({x:source.x,y:source.y,tEmit:lastEmit,arrived:false});
+      }
+    }
+
+    wavefronts=wavefronts.filter(w=>simTime-w.tEmit<MAX_AGE);
+
+    for(const w of wavefronts){
+      if(w.arrived) continue;
+      const rad=WAVE_SPEED*(simTime-w.tEmit);
+      const dist=Math.hypot(listener.x-w.x,listener.y-w.y);
+      if(rad>=dist){ w.arrived=true; ping(); recentHits.push(simTime); }
+    }
+    // display meter only: how many waves have arrived in the last 120 ms
+    recentHits=recentHits.filter(t=>simTime-t<0.12);
+
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  function draw(){
+    if(trailsOn){ ctx.fillStyle='rgba(10,20,24,0.28)'; ctx.fillRect(0,0,W,H); }
+    else { ctx.fillStyle='#0a1418'; ctx.fillRect(0,0,W,H); }
+
+    // baseline path
+    ctx.strokeStyle='rgba(28,51,60,0.9)'; ctx.lineWidth=1; ctx.setLineDash([4,8]);
+    ctx.beginPath();
+    if(mode==='h'){ ctx.moveTo(0,source.y); ctx.lineTo(W,source.y); }
+    else          { ctx.moveTo(source.x,0); ctx.lineTo(source.x,H); }
+    ctx.stroke(); ctx.setLineDash([]);
+
+    for(const w of wavefronts){
+      const age=simTime-w.tEmit, rad=WAVE_SPEED*age, fade=Math.max(0,1-age/MAX_AGE);
+      ctx.beginPath(); ctx.arc(w.x,w.y,rad,0,Math.PI*2);
+      ctx.strokeStyle=`rgba(63,214,196,${0.06+0.30*fade})`; ctx.lineWidth=1.2; ctx.stroke();
+    }
+
+    const supersonic=mach>1;
+    ctx.beginPath(); ctx.arc(listener.x,listener.y,7,0,Math.PI*2);
+    ctx.fillStyle=supersonic?'#ffb347':'#3fd6c4'; ctx.fill();
+    ctx.beginPath(); ctx.arc(listener.x,listener.y,12,0,Math.PI*2);
+    ctx.strokeStyle=supersonic?'rgba(255,179,71,0.4)':'rgba(63,214,196,0.4)'; ctx.lineWidth=1.5; ctx.stroke();
+    ctx.font='10px monospace'; ctx.fillStyle='#8fb3b0'; ctx.textAlign='center';
+    ctx.fillText('LISTENER',listener.x,listener.y+26);
+    if(!listenerCustom){ ctx.fillStyle='rgba(143,179,176,0.55)'; ctx.fillText('press & drag to move',listener.x,listener.y+39); }
+
+    // source craft, pointed along travel
+    ctx.save(); ctx.translate(source.x,source.y); ctx.rotate(Math.atan2(dir.y,dir.x));
+    ctx.beginPath(); ctx.moveTo(10,0); ctx.lineTo(-7,5); ctx.lineTo(-3,0); ctx.lineTo(-7,-5); ctx.closePath();
+    ctx.fillStyle='#e8f4f2'; ctx.fill(); ctx.restore();
+
+    updateReadout(supersonic);
+  }
+
+  function updateReadout(supersonic){
+    const regime=supersonic?'SUPERSONIC':(mach>0.98?'TRANSONIC':'SUBSONIC');
+    const cls=supersonic?'sup-r':'sub-r';
+    let coneLine = supersonic
+      ? `<div><span class="k">mach angle </span><span class="v">${(Math.asin(1/mach)*180/Math.PI).toFixed(1)}°</span></div>`
+      : `<div><span class="k">mach angle </span><span class="v">— none —</span></div>`;
+    const pile = recentHits.length;
+    const arrivals = pile ? `${pile}/120ms` : '—';
+    readout.innerHTML=
+      `<div class="regime ${cls}">${regime}</div>`+
+      `<div><span class="k">source  </span><span class="v">${(mach*WAVE_SPEED).toFixed(0)} px/s</span></div>`+
+      `<div><span class="k">waves   </span><span class="v">${WAVE_SPEED} px/s</span></div>`+
+      `<div><span class="k">spawn   </span><span class="v">${rate}/s</span></div>`+
+      coneLine+
+      `<div><span class="k">rings    </span><span class="v">${wavefronts.length}</span></div>`+
+      `<div><span class="k">arrivals </span><span class="v">${arrivals}</span></div>`;
+  }
+
+  machSlider.addEventListener('input',()=>{
+    mach=parseFloat(machSlider.value);
+    machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
+  });
+  rateSlider.addEventListener('input',()=>{
+    rate=parseInt(rateSlider.value); emitInterval=1/rate; rateVal.textContent=rate+'/s';
+  });
+  playBtn.addEventListener('click',()=>{
+    playing=!playing; playBtn.textContent=playing?'Pause':'Play'; playBtn.classList.toggle('on',playing);
+  });
+  soundBtn.addEventListener('click',()=>{
+    soundOn=!soundOn; if(soundOn) ensureAudio();
+    soundBtn.textContent='Sound: '+(soundOn?'on':'off'); soundBtn.classList.toggle('on',soundOn);
+  });
+  axisBtn.addEventListener('click',()=>{
+    mode = mode==='h' ? 'v' : 'h';
+    axisBtn.textContent='Axis: '+(mode==='h'?'Horiz':'Vert');
+    reset();
+  });
+  trailsBtn.addEventListener('click',()=>{
+    trailsOn=!trailsOn; trailsBtn.textContent='Trails: '+(trailsOn?'on':'off'); trailsBtn.classList.toggle('on',trailsOn);
+  });
+  resetBtn.addEventListener('click',reset);
+
+  // ---- drag the observer (mouse + touch, unified pointer events) ----
+  function pointerPos(e){
+    const r=canvas.getBoundingClientRect();
+    return { x:e.clientX-r.left, y:e.clientY-r.top };
+  }
+  function grab(e){
+    dragging=true; listenerCustom=true; canvas.classList.add('grabbing');
+    const p=pointerPos(e);
+    listener.x=Math.max(0,Math.min(W,p.x)); listener.y=Math.max(0,Math.min(H,p.y));
+    if(canvas.setPointerCapture && e.pointerId!=null) canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+  function moveP(e){
+    if(!dragging) return;
+    const p=pointerPos(e);
+    listener.x=Math.max(0,Math.min(W,p.x)); listener.y=Math.max(0,Math.min(H,p.y));
+    e.preventDefault();
+  }
+  function release(){ dragging=false; canvas.classList.remove('grabbing'); }
+  canvas.addEventListener('pointerdown',grab);
+  canvas.addEventListener('pointermove',moveP);
+  canvas.addEventListener('pointerup',release);
+  canvas.addEventListener('pointercancel',release);
+
+  // reflect initial control state
+  trailsBtn.textContent='Trails: '+(trailsOn?'on':'off'); trailsBtn.classList.toggle('on',trailsOn);
+  axisBtn.textContent='Axis: '+(mode==='h'?'Horiz':'Vert');
+
+  resize(); reset();
+  machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
+  rateVal.textContent=rate+'/s';
+  requestAnimationFrame(frame);
+}
+
+loadConfig().then(start);

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mach Scope — wavefront boom simulation</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <h1>Mach<span class="tag">·</span>Scope</h1>
+  <p class="sub">Rings are wavefronts left where they were emitted. Push the source past its own waves and the rings stack on the listener — that pile-up is the boom.</p>
+</header>
+
+<div class="stage-wrap">
+  <canvas id="c"></canvas>
+  <div class="readout" id="readout"></div>
+</div>
+
+<div class="controls">
+  <div class="srow">
+    <label>Mach</label>
+    <input id="mach" type="range" min="0.30" max="2.60" step="0.01" value="0.70">
+    <span class="sval" id="machval">0.70</span>
+  </div>
+  <div class="srow">
+    <label>Spawn</label>
+    <input id="rate" type="range" min="2" max="45" step="1" value="15">
+    <span class="sval" id="rateval">15/s</span>
+  </div>
+  <div class="btnrow">
+    <button id="play" class="on">Pause</button>
+    <button id="sound">Sound: off</button>
+    <button id="axis">Axis: Horiz</button>
+    <button id="trails" class="on">Trails: on</button>
+    <button id="reset">Reset</button>
+  </div>
+</div>
+
+<script type="module" src="/main.js"></script>
+</body>
+</html>
