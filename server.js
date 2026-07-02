@@ -21,7 +21,8 @@ const SIM_CONFIG = {
     mode: 'h', // 'h' horizontal travel, 'v' vertical
     trails: true,
     paused: true, // start paused
-    sound: true // start with sound enabled
+    sound: true, // start with sound enabled
+    soundKind: 'boom' // impulse voice: 'boom' | 'crack' | 'thud'
   },
   limits: {
     mach: { min: 0, max: 2.6, step: 0.01 },

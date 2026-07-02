@@ -65,6 +65,7 @@ input[type=range]::-webkit-slider-thumb{
 input[type=range]::-moz-range-thumb{
   width:20px;height:20px;border-radius:50%;background:var(--textbright);border:3px solid var(--ink);cursor:pointer;
 }
+.voicebtns{display:flex;gap:8px;flex:1}
 .btnrow{display:flex;gap:8px;flex-wrap:wrap}
 button{
   font-family:inherit;font-size:10px;letter-spacing:.11em;text-transform:uppercase;color:var(--textbright);

@@ -4,7 +4,7 @@
 const FALLBACK_CONFIG = {
   waveSpeed: 150,
   maxAge: 7.0,
-  defaults: { mach: 0.5, rate: 15, reach: 1050, mode: 'h', trails: true, paused: true, sound: true },
+  defaults: { mach: 0.5, rate: 15, reach: 1050, mode: 'h', trails: true, paused: true, sound: true, soundKind: 'boom' },
   limits: {
     mach: { min: 0, max: 2.6, step: 0.01 },
     rate: { min: 2, max: 45, step: 1 },
@@ -32,6 +32,7 @@ function start(config){
   const playBtn=document.getElementById('play'), soundBtn=document.getElementById('sound');
   const axisBtn=document.getElementById('axis'), trailsBtn=document.getElementById('trails');
   const resetBtn=document.getElementById('reset');
+  const voiceBtns=document.querySelectorAll('.voice');
 
   // apply server-provided limits + defaults to the controls
   machSlider.min=config.limits.mach.min; machSlider.max=config.limits.mach.max; machSlider.step=config.limits.mach.step;
@@ -49,6 +50,7 @@ function start(config){
   let emitInterval=1/rate;
   let mode=config.defaults.mode;           // 'h' horizontal, 'v' vertical
   let playing=!config.defaults.paused, soundOn=config.defaults.sound, trailsOn=config.defaults.trails;
+  let soundKind=config.defaults.soundKind || 'boom';
 
   let W=0,H=0,DPR=1;
   let source={x:0,y:0}, listener={x:0,y:0}, dir={x:1,y:0};
@@ -99,11 +101,33 @@ function start(config){
     for(let i=0;i<n;i++){ const x=i/(n-1)*2-1; c[i]=Math.tanh(drive*x); }
     return c;
   }
-  function makePingBuffer(){
-    // One wavefront's contribution: a sharp click transient + a short low-freq body.
-    // Identical every time, so coincident copies reinforce.
-    const sr=actx.sampleRate, dur=0.18, n=Math.ceil(sr*dur);
-    const b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
+  // One wavefront's contribution — identical every time so coincident copies
+  // reinforce. Three selectable "voices" shape that single impulse differently.
+  function makePingBuffer(kind){
+    const sr=actx.sampleRate;
+    if(kind==='crack'){
+      const dur=0.12, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
+      for(let i=0;i<n;i++){
+        const x=i/sr;
+        const noise=(Math.random()*2-1)*Math.exp(-x*70);          // snappy noise burst
+        const tone=Math.sin(2*Math.PI*430*x)*Math.exp(-x*48);     // bright tone
+        const click=i<sr*0.002 ? (1-i/(sr*0.002)) : 0;            // very sharp attack
+        d[i]=0.45*noise+0.5*tone+0.6*click;
+      }
+      return b;
+    }
+    if(kind==='thud'){
+      const dur=0.30, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
+      for(let i=0;i<n;i++){
+        const x=i/sr;
+        const body=Math.sin(2*Math.PI*62*x)*Math.exp(-x*11);      // deep low body
+        const sub=Math.sin(2*Math.PI*38*x)*Math.exp(-x*8)*0.6;    // sub reinforcement
+        d[i]=0.85*body+sub;
+      }
+      return b;
+    }
+    // 'boom' (default): sharp click transient + short low-freq body.
+    const dur=0.18, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
     for(let i=0;i<n;i++){
       const x=i/sr;
       const body=Math.sin(2*Math.PI*110*x)*Math.exp(-x*20);        // low thump
@@ -120,7 +144,7 @@ function start(config){
       shaper=actx.createWaveShaper(); shaper.curve=makeTanhCurve(1.1); shaper.oversample='4x';
       master=actx.createGain();  master.gain.value=1.6;   // loud makeup after saturation
       bus.connect(shaper); shaper.connect(master); master.connect(actx.destination);
-      pingBuf=makePingBuffer();
+      pingBuf=makePingBuffer(soundKind);
     }
     if(actx.state==='suspended') actx.resume();
   }
@@ -277,6 +301,13 @@ function start(config){
   soundBtn.addEventListener('click',()=>{
     soundOn=!soundOn; if(soundOn) ensureAudio(); updateSoundIcon();
   });
+  voiceBtns.forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      soundKind=btn.dataset.sound;
+      voiceBtns.forEach(b=>b.classList.toggle('on',b===btn));
+      if(actx) pingBuf=makePingBuffer(soundKind);   // swap the live voice
+    });
+  });
   axisBtn.addEventListener('click',()=>{
     mode = mode==='h' ? 'v' : 'h';
     axisBtn.textContent='Axis: '+(mode==='h'?'Horiz':'Vert');
@@ -328,6 +359,7 @@ function start(config){
   makeEditable(rateVal, rateSlider);
   makeEditable(reachVal, reachSlider);
   updatePlayIcon(); updateSoundIcon();
+  voiceBtns.forEach(b=>b.classList.toggle('on',b.dataset.sound===soundKind));
 
   resize(); reset();
   machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
