@@ -269,17 +269,25 @@ function start(config){
     const r=canvas.getBoundingClientRect();
     return { x:e.clientX-r.left, y:e.clientY-r.top };
   }
+  const LISTENER_HIT=18;                        // px grab radius around the listener
+  let grabOffset={x:0,y:0};
+  function overListener(p){ return Math.hypot(p.x-listener.x,p.y-listener.y)<=LISTENER_HIT; }
   function grab(e){
-    dragging=true; listenerCustom=true; canvas.classList.add('grabbing');
     const p=pointerPos(e);
-    listener.x=Math.max(0,Math.min(W,p.x)); listener.y=Math.max(0,Math.min(H,p.y));
+    if(!overListener(p)) return;                // must actually grab the listener
+    dragging=true; listenerCustom=true; canvas.classList.add('grabbing');
+    grabOffset.x=listener.x-p.x; grabOffset.y=listener.y-p.y;   // drag from where you grabbed
     if(canvas.setPointerCapture && e.pointerId!=null) canvas.setPointerCapture(e.pointerId);
     e.preventDefault();
   }
   function moveP(e){
-    if(!dragging) return;
     const p=pointerPos(e);
-    listener.x=Math.max(0,Math.min(W,p.x)); listener.y=Math.max(0,Math.min(H,p.y));
+    if(!dragging){
+      canvas.style.cursor = overListener(p) ? 'grab' : 'default';   // hint when hovering it
+      return;
+    }
+    listener.x=Math.max(0,Math.min(W,p.x+grabOffset.x));
+    listener.y=Math.max(0,Math.min(H,p.y+grabOffset.y));
     e.preventDefault();
   }
   function release(){ dragging=false; canvas.classList.remove('grabbing'); }

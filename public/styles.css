@@ -20,7 +20,7 @@ h1{font-size:12px;font-weight:600;letter-spacing:.22em;text-transform:uppercase;
 h1 .tag{color:var(--calm)}
 .sub{font-size:10px;letter-spacing:.03em;color:var(--calmdim);max-width:40ch}
 .stage-wrap{flex:1;position:relative;min-height:0}
-canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:default}
 canvas.grabbing{cursor:grabbing}
 .readout{
   position:absolute;top:10px;left:12px;font-size:11px;line-height:1.65;
