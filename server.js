@@ -17,16 +17,16 @@ const SIM_CONFIG = {
   defaults: {
     mach: 0.5, // starting Mach number
     rate: 15, // wavefronts spawned per second
-    reach: 1050, // px — max radius a wavefront reaches before it is culled
+    reach: 900, // px — max radius a wavefront reaches before it is culled
     mode: 'h', // 'h' horizontal travel, 'v' vertical
     trails: true,
     paused: true, // start paused
     sound: true, // start with sound enabled
-    soundKind: 'boom' // impulse voice: 'boom' | 'crack' | 'thud'
+    soundKind: 'thud' // impulse voice: 'boom' | 'crack' | 'thud'
   },
   limits: {
     mach: { min: 0, max: 2.6, step: 0.01 },
-    rate: { min: 2, max: 45, step: 1 },
+    rate: { min: 1, max: 120, step: 1 },
     reach: { min: 200, max: 2500, step: 50 }
   }
 };

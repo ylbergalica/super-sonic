@@ -4,10 +4,10 @@
 const FALLBACK_CONFIG = {
   waveSpeed: 150,
   maxAge: 7.0,
-  defaults: { mach: 0.5, rate: 15, reach: 1050, mode: 'h', trails: true, paused: true, sound: true, soundKind: 'boom' },
+  defaults: { mach: 0.5, rate: 15, reach: 900, mode: 'h', trails: true, paused: true, sound: true, soundKind: 'thud' },
   limits: {
     mach: { min: 0, max: 2.6, step: 0.01 },
-    rate: { min: 2, max: 45, step: 1 },
+    rate: { min: 1, max: 120, step: 1 },
     reach: { min: 200, max: 2500, step: 50 }
   }
 };
@@ -211,7 +211,7 @@ function start(config){
     ctx.strokeStyle=supersonic?'rgba(255,179,71,0.4)':'rgba(63,214,196,0.4)'; ctx.lineWidth=1.5; ctx.stroke();
     ctx.font='10px monospace'; ctx.fillStyle='#8fb3b0'; ctx.textAlign='center';
     ctx.fillText('LISTENER',listener.x,listener.y+26);
-    if(!listenerCustom){ ctx.fillStyle='rgba(143,179,176,0.55)'; ctx.fillText('press & drag to move',listener.x,listener.y+39); }
+    if(!listenerCustom){ ctx.fillStyle='rgba(143,179,176,0.55)'; }
 
     // source craft, pointed along travel
     ctx.save(); ctx.translate(source.x,source.y); ctx.rotate(Math.atan2(dir.y,dir.x));
