@@ -162,14 +162,22 @@ function start(config){
     if(dt>0.05) dt=0.05;
 
     if(playing){
+      // Advance the source across the whole frame, but emit each wavefront at the
+      // interpolated position the source actually occupied at its emission time —
+      // not at the end-of-frame position. Stamping every ring at the frame-end spot
+      // bunches them (worse the faster the source moves, i.e. at high Mach or high
+      // spawn rate) and warps the cone geometry.
+      const prevTime=simTime, prevX=source.x, prevY=source.y;
       simTime+=dt;
       const sourceSpeed=mach*WAVE_SPEED;
-      source.x+=dir.x*sourceSpeed*dt; source.y+=dir.y*sourceSpeed*dt;
-      if(source.x>W*1.05 || source.y>H*1.05) reset();
-      while(simTime-lastEmit>=emitInterval){
+      const nextX=source.x+dir.x*sourceSpeed*dt, nextY=source.y+dir.y*sourceSpeed*dt;
+      while(lastEmit+emitInterval<=simTime){
         lastEmit+=emitInterval;
-        wavefronts.push({x:source.x,y:source.y,tEmit:lastEmit,arrived:false});
+        const alpha=dt>0 ? (lastEmit-prevTime)/dt : 1;   // fraction into the frame this ring was emitted
+        wavefronts.push({x:prevX+(nextX-prevX)*alpha,y:prevY+(nextY-prevY)*alpha,tEmit:lastEmit,arrived:false});
       }
+      source.x=nextX; source.y=nextY;
+      if(source.x>W*1.05 || source.y>H*1.05) reset();
     }
 
     wavefronts=wavefronts.filter(w=>simTime-w.tEmit<maxAge);
@@ -202,6 +210,27 @@ function start(config){
       const age=simTime-w.tEmit, rad=WAVE_SPEED*age, fade=Math.max(0,1-age/maxAge);
       ctx.beginPath(); ctx.arc(w.x,w.y,rad,0,Math.PI*2);
       ctx.strokeStyle=`rgba(63,214,196,${0.06+0.30*fade})`; ctx.lineWidth=1.2; ctx.stroke();
+    }
+
+    // Mach cone: the shock envelope tangent to every ring. Bare circles only make
+    // the pile-up obvious at exactly Mach 1 (where it collapses to a cusp); above
+    // Mach 1 the eye needs the tangent lines drawn explicitly. Half-angle μ=asin(1/M),
+    // apex at the source, trailing backward along −travel. Opacity ramps in over
+    // Mach 1.00→1.15 so the transonic→supersonic transition reads as a smooth reveal
+    // instead of a wall snapping on at exactly Mach 1.
+    if(mach>=1){
+      const coneAlpha=Math.min(1,Math.max(0,(mach-1)/0.15));
+      if(coneAlpha>0){
+        const mu=Math.asin(1/mach), len=Math.hypot(W,H);
+        ctx.save();
+        ctx.translate(source.x,source.y); ctx.rotate(Math.atan2(dir.y,dir.x));
+        ctx.strokeStyle=`rgba(255,179,71,${(0.75*coneAlpha).toFixed(3)})`; ctx.lineWidth=2;
+        ctx.beginPath();
+        ctx.moveTo(0,0); ctx.lineTo(-Math.cos(mu)*len, Math.sin(mu)*len);
+        ctx.moveTo(0,0); ctx.lineTo(-Math.cos(mu)*len,-Math.sin(mu)*len);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     const supersonic=mach>1;
