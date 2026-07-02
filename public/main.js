@@ -1,10 +1,21 @@
-// Mach Scope client. Physics constants come from the server (/api/config); if
-// that request fails we fall back to these baked-in defaults so the sim still
-// runs fully offline.
+// Mach Scope — FDTD build (Option D).
+//
+// This build simulates nothing analytically. It integrates the 2D acoustic wave
+// equation  d^2p/dt^2 = c^2 (d^2p/dx^2 + d^2p/dy^2)  on a grid with a leapfrog
+// stencil, drives a moving point source into it, and reads the pressure at the
+// listener cell. The Mach cone, the shock pile-up and the boom all self-form in
+// the field because the grid genuinely propagates and superposes the wavefronts.
+// No asin(1/M), no cone geometry, no coincidence counting — just the PDE.
+//
+// The honest cost of that purity: audio comes off the listener cell at the FDTD
+// step rate (a few hundred Hz), so it is a low-frequency reconstruction — a boom
+// "whump" that swells as the cone crosses, not a crisp high-rate crack. That is
+// the documented trade-off of reading audio straight from a real-time field.
+
 const FALLBACK_CONFIG = {
   waveSpeed: 150,
   maxAge: 7.0,
-  defaults: { mach: 0.5, rate: 15, reach: 900, mode: 'h', trails: true, paused: true, sound: true, soundKind: 'thud' },
+  defaults: { mach: 0.5, rate: 15, reach: 900, mode: 'h', trails: true, paused: true, sound: true, soundKind: 'boom' },
   limits: {
     mach: { min: 0, max: 2.6, step: 0.01 },
     rate: { min: 1, max: 120, step: 1 },
@@ -27,36 +38,66 @@ function start(config){
   const canvas=document.getElementById('c'), ctx=canvas.getContext('2d');
   const readout=document.getElementById('readout');
   const machSlider=document.getElementById('mach'), machVal=document.getElementById('machval');
-  const rateSlider=document.getElementById('rate'), rateVal=document.getElementById('rateval');
-  const reachSlider=document.getElementById('reach'), reachVal=document.getElementById('reachval');
+  const freqSlider=document.getElementById('rate'), freqVal=document.getElementById('rateval');
+  const dampSlider=document.getElementById('reach'), dampVal=document.getElementById('reachval');
   const playBtn=document.getElementById('play'), soundBtn=document.getElementById('sound');
   const axisBtn=document.getElementById('axis'), trailsBtn=document.getElementById('trails');
   const resetBtn=document.getElementById('reset');
   const voiceBtns=document.querySelectorAll('.voice');
 
-  // apply server-provided limits + defaults to the controls
+  // The Spawn/Reach sliders are repurposed for this build: Spawn -> source pitch,
+  // Reach -> boundary absorption. Relabel and rerange them so the UI stays honest.
+  document.querySelectorAll('.controls .srow label')[1].textContent='Pitch';
+  document.querySelectorAll('.controls .srow label')[2].textContent='Absorb';
   machSlider.min=config.limits.mach.min; machSlider.max=config.limits.mach.max; machSlider.step=config.limits.mach.step;
-  rateSlider.min=config.limits.rate.min; rateSlider.max=config.limits.rate.max; rateSlider.step=config.limits.rate.step;
-  reachSlider.min=config.limits.reach.min; reachSlider.max=config.limits.reach.max; reachSlider.step=config.limits.reach.step;
+  freqSlider.min=4;  freqSlider.max=60;  freqSlider.step=1;   // source wavelength control
+  dampSlider.min=0;  dampSlider.max=100; dampSlider.step=1;   // edge absorption %
   machSlider.value=config.defaults.mach;
-  rateSlider.value=config.defaults.rate;
-  reachSlider.value=config.defaults.reach;
+  freqSlider.value=32;
+  dampSlider.value=70;
 
-  const WAVE_SPEED=config.waveSpeed;   // px/s — ring expansion speed
-  let reach=parseInt(reachSlider.value);  // px — max radius a wavefront reaches before culling
-  let maxAge=reach/WAVE_SPEED;            // s before a ring is culled (derived from reach)
+  const C2=0.5;                          // Courant number squared (leapfrog stability: <= 0.5)
+  const WAVE_CELLS=Math.sqrt(C2);        // numerical wave speed, cells per FDTD step
+  const SUBSTEPS=4;                      // FDTD steps advanced per animation frame
+  const GW=220;                          // grid width in cells (height derived from aspect)
+
   let mach=parseFloat(machSlider.value);
-  let rate=parseInt(rateSlider.value);     // circles per second
-  let emitInterval=1/rate;
-  let mode=config.defaults.mode;           // 'h' horizontal, 'v' vertical
-  let playing=!config.defaults.paused, soundOn=config.defaults.sound, trailsOn=config.defaults.trails;
+  let pitch=parseInt(freqSlider.value);  // source cycles set indirectly via wavelength
+  let absorb=parseInt(dampSlider.value);
+  let mode=config.defaults.mode;
+  let playing=!config.defaults.paused, soundOn=config.defaults.sound, glowOn=config.defaults.trails;
   let soundKind=config.defaults.soundKind || 'boom';
 
-  let W=0,H=0,DPR=1;
-  let source={x:0,y:0}, listener={x:0,y:0}, dir={x:1,y:0};
-  let wavefronts=[], lastEmit=0, simTime=0;
-  let listenerCustom=false, dragging=false;
-  let recentHits=[];                 // arrival timestamps — DISPLAY METER ONLY, does not drive sound
+  let W=0,H=0,DPR=1, GH=0;
+  // FDTD fields (flat Float32Arrays, size GW*GH): p=now, pPrev=previous, pNext=next.
+  let p=null, pPrev=null, pNext=null, damp=null;
+  let off=null, offCtx=null, img=null;      // offscreen grid-sized canvas for rendering
+  let src={x:0,y:0}, dir={x:1,y:0}, phase=0, stepCount=0;
+  let listener={x:0,y:0}, listenerCustom=false, dragging=false;
+  let probe=0, probePeak=0;                  // latest listener-cell pressure + running peak
+
+  const idx=(i,j)=>j*GW+i;
+
+  function allocGrid(){
+    GH=Math.max(80,Math.round(GW*H/Math.max(W,1)));
+    const N=GW*GH;
+    p=new Float32Array(N); pPrev=new Float32Array(N); pNext=new Float32Array(N);
+    damp=new Float32Array(N);
+    // Absorbing sponge: cells within `margin` of an edge lose energy each step so
+    // wavefronts leave the grid instead of reflecting back in.
+    const margin=18;
+    const edgeLoss=0.02+0.10*(absorb/100);   // how hard the border bites
+    for(let j=0;j<GH;j++){
+      for(let i=0;i<GW;i++){
+        const d=Math.min(i,j,GW-1-i,GH-1-j);
+        let f=1;
+        if(d<margin){ const t=1-d/margin; f=1-edgeLoss*t*t; }
+        damp[idx(i,j)]=f;
+      }
+    }
+    off=document.createElement('canvas'); off.width=GW; off.height=GH;
+    offCtx=off.getContext('2d'); img=offCtx.createImageData(GW,GH);
+  }
 
   function resize(){
     DPR=Math.min(window.devicePixelRatio||1,2);
@@ -64,188 +105,147 @@ function start(config){
     W=r.width; H=r.height;
     canvas.width=Math.round(W*DPR); canvas.height=Math.round(H*DPR);
     ctx.setTransform(DPR,0,0,DPR,0,0);
+    ctx.imageSmoothingEnabled=true;
+    allocGrid();
     placeListener();
   }
   window.addEventListener('resize',resize);
 
   function placeListener(){
-    if(listenerCustom){                                // user placed it — keep, just clamp on screen
+    if(listenerCustom){
       listener.x=Math.max(0,Math.min(W,listener.x));
       listener.y=Math.max(0,Math.min(H,listener.y));
       return;
     }
-    if(mode==='h'){
-      listener.x=W*0.72; listener.y=H*0.40+H*0.20;   // ahead + offset below path
-    }else{
-      listener.x=W*0.44+W*0.20; listener.y=H*0.72;    // ahead + offset to side
-    }
+    if(mode==='h'){ listener.x=W*0.72; listener.y=H*0.60; }
+    else          { listener.x=W*0.64; listener.y=H*0.72; }
   }
 
   function reset(){
-    wavefronts=[]; recentHits=[]; simTime=0; lastEmit=0;
-    if(mode==='h'){ dir={x:1,y:0}; source.x=W*0.05; source.y=H*0.40; }
-    else          { dir={x:0,y:1}; source.x=W*0.44; source.y=H*0.05; }
+    if(p) { p.fill(0); pPrev.fill(0); pNext.fill(0); }
+    phase=0; stepCount=0; probePeak=0;
+    if(mode==='h'){ dir={x:1,y:0}; src.x=GW*0.06; src.y=GH*0.5; }
+    else          { dir={x:0,y:1}; src.x=GW*0.5;  src.y=GH*0.06; }
     placeListener();
   }
 
-  // ---- audio: every wavefront that reaches the listener fires ONE identical
-  // impulse into a shared bus. Overlapping impulses SUM in the graph on their own —
-  // that summation IS the loudness. Nothing is keyed to a "boom" condition; a pile-up
-  // is just many identical pings landing at once. The bus ends in a tanh soft-clip so
-  // a dense sum saturates into a loud, full crack instead of harsh digital clipping
-  // (the audio analog of the shock steepening rather than growing without bound).
-  let actx=null, bus=null, shaper=null, master=null, pingBuf=null;
+  // Source wavelength in cells (Pitch slider). Longer wavelength => rings farther
+  // apart. Phase advances so one wavelength is emitted per (wavelength / waveSpeed)
+  // steps, i.e. the source radiates at the grid wave speed like everything else.
+  function sourceStep(){
+    const wavelength=freqSlider.max+4-pitch;        // 4..60 slider -> ~4..60 cell spacing
+    const cyclesPerStep=WAVE_CELLS/wavelength;
+    phase+=2*Math.PI*cyclesPerStep;
+    const amp=(soundKind==='crack')?1.2:(soundKind==='thud')?0.7:0.9;
+    return amp*Math.sin(phase);
+  }
 
-  function makeTanhCurve(drive){
-    const n=1024, c=new Float32Array(n);
-    for(let i=0;i<n;i++){ const x=i/(n-1)*2-1; c[i]=Math.tanh(drive*x); }
-    return c;
-  }
-  // One wavefront's contribution — identical every time so coincident copies
-  // reinforce. Three selectable "voices" shape that single impulse differently.
-  function makePingBuffer(kind){
-    const sr=actx.sampleRate;
-    if(kind==='crack'){
-      const dur=0.12, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
-      for(let i=0;i<n;i++){
-        const x=i/sr;
-        const noise=(Math.random()*2-1)*Math.exp(-x*70);          // snappy noise burst
-        const tone=Math.sin(2*Math.PI*430*x)*Math.exp(-x*48);     // bright tone
-        const click=i<sr*0.002 ? (1-i/(sr*0.002)) : 0;            // very sharp attack
-        d[i]=0.45*noise+0.5*tone+0.6*click;
+  // One FDTD leapfrog step: update the interior, absorb at the border, inject the
+  // moving source, advance it, then rotate the buffers.
+  function fdtdStep(){
+    for(let j=1;j<GH-1;j++){
+      const row=j*GW;
+      for(let i=1;i<GW-1;i++){
+        const k=row+i;
+        const lap=p[k+1]+p[k-1]+p[k+GW]+p[k-GW]-4*p[k];
+        pNext[k]=(2*p[k]-pPrev[k]+C2*lap)*damp[k];
       }
-      return b;
     }
-    if(kind==='thud'){
-      const dur=0.30, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
-      for(let i=0;i<n;i++){
-        const x=i/sr;
-        const body=Math.sin(2*Math.PI*62*x)*Math.exp(-x*11);      // deep low body
-        const sub=Math.sin(2*Math.PI*38*x)*Math.exp(-x*8)*0.6;    // sub reinforcement
-        d[i]=0.85*body+sub;
+
+    // Soft (additive) source spread over a 3x3 footprint to keep the grid quiet.
+    const s=sourceStep();
+    const si=Math.round(src.x), sj=Math.round(src.y);
+    for(let dj=-1;dj<=1;dj++){
+      for(let di=-1;di<=1;di++){
+        const i=si+di, j=sj+dj;
+        if(i>0&&i<GW-1&&j>0&&j<GH-1){
+          const w=(di===0&&dj===0)?1:0.5;
+          pNext[idx(i,j)]+=s*w*0.5;
+        }
       }
-      return b;
     }
-    // 'boom' (default): sharp click transient + short low-freq body.
-    const dur=0.18, n=Math.ceil(sr*dur), b=actx.createBuffer(1,n,sr), d=b.getChannelData(0);
-    for(let i=0;i<n;i++){
-      const x=i/sr;
-      const body=Math.sin(2*Math.PI*110*x)*Math.exp(-x*20);        // low thump
-      const ring=Math.sin(2*Math.PI*260*x)*Math.exp(-x*32)*0.5;    // a little body
-      const click=i<sr*0.003 ? (1-i/(sr*0.003))*0.7 : 0;           // attack transient
-      d[i]=0.6*body+ring+click;
+
+    // Advance the source; loop it back once it leaves the grid.
+    if(playing){
+      const speed=mach*WAVE_CELLS;             // cells per step; source outruns waves when mach>1
+      src.x+=dir.x*speed; src.y+=dir.y*speed;
+      if(src.x>GW*1.05||src.y>GH*1.05) reset();
     }
-    return b;
+
+    // Read the listener cell, then rotate buffers (pPrev<-p<-pNext).
+    const li=Math.max(1,Math.min(GW-2,Math.round(listener.x/W*GW)));
+    const lj=Math.max(1,Math.min(GH-2,Math.round(listener.y/H*GH)));
+    probe=pNext[idx(li,lj)];
+    if(Math.abs(probe)>probePeak) probePeak=Math.abs(probe);
+    const tmp=pPrev; pPrev=p; p=pNext; pNext=tmp;
+    stepCount++;
   }
+
+  // ---- audio: read straight from the listener cell. The FDTD produces samples at
+  // the step rate (~SUBSTEPS*fps Hz), far below audio rate, so a ScriptProcessor
+  // reconstructs them by sample-and-hold + smoothing — a faithful but low-frequency
+  // rendering of the real field pressure. The boom is the pressure surge itself.
+  let actx=null, sp=null, AUDIO_GAIN=6;
   function ensureAudio(){
-    if(!actx){
-      actx=new (window.AudioContext||window.webkitAudioContext)();
-      bus=actx.createGain();     bus.gain.value=1.0;      // pings sum here
-      shaper=actx.createWaveShaper(); shaper.curve=makeTanhCurve(1.1); shaper.oversample='4x';
-      master=actx.createGain();  master.gain.value=1.6;   // loud makeup after saturation
-      bus.connect(shaper); shaper.connect(master); master.connect(actx.destination);
-      pingBuf=makePingBuffer(soundKind);
-    }
+    if(actx){ if(actx.state==='suspended') actx.resume(); return; }
+    actx=new (window.AudioContext||window.webkitAudioContext)();
+    sp=actx.createScriptProcessor(2048,0,1);
+    let smooth=0;
+    sp.onaudioprocess=(e)=>{
+      const out=e.outputBuffer.getChannelData(0);
+      for(let n=0;n<out.length;n++){
+        const target=soundOn?probe*AUDIO_GAIN:0;
+        smooth+=0.03*(target-smooth);          // one-pole reconstruction filter
+        out[n]=Math.tanh(smooth);              // shock saturates, never clips harshly
+      }
+    };
+    sp.connect(actx.destination);
     if(actx.state==='suspended') actx.resume();
-  }
-  function ping(){
-    if(!soundOn||!actx) return;
-    const src=actx.createBufferSource(); src.buffer=pingBuf;
-    const g=actx.createGain(); g.gain.value=0.09;   // one wave alone = soft; overlap builds loudness
-    src.connect(g); g.connect(bus);
-    src.start(actx.currentTime+0.004);
   }
 
   let lastT=performance.now();
   function frame(now){
     let dt=(now-lastT)/1000; lastT=now;
     if(dt>0.05) dt=0.05;
-
-    if(playing){
-      // Advance the source across the whole frame, but emit each wavefront at the
-      // interpolated position the source actually occupied at its emission time —
-      // not at the end-of-frame position. Stamping every ring at the frame-end spot
-      // bunches them (worse the faster the source moves, i.e. at high Mach or high
-      // spawn rate) and warps the cone geometry.
-      const prevTime=simTime, prevX=source.x, prevY=source.y;
-      simTime+=dt;
-      const sourceSpeed=mach*WAVE_SPEED;
-      const nextX=source.x+dir.x*sourceSpeed*dt, nextY=source.y+dir.y*sourceSpeed*dt;
-      while(lastEmit+emitInterval<=simTime){
-        lastEmit+=emitInterval;
-        const alpha=dt>0 ? (lastEmit-prevTime)/dt : 1;   // fraction into the frame this ring was emitted
-        wavefronts.push({x:prevX+(nextX-prevX)*alpha,y:prevY+(nextY-prevY)*alpha,tEmit:lastEmit,arrived:false});
-      }
-      source.x=nextX; source.y=nextY;
-      if(source.x>W*1.05 || source.y>H*1.05) reset();
-    }
-
-    wavefronts=wavefronts.filter(w=>simTime-w.tEmit<maxAge);
-
-    for(const w of wavefronts){
-      if(w.arrived) continue;
-      const rad=WAVE_SPEED*(simTime-w.tEmit);
-      const dist=Math.hypot(listener.x-w.x,listener.y-w.y);
-      if(rad>=dist){ w.arrived=true; ping(); recentHits.push(simTime); }
-    }
-    // display meter only: how many waves have arrived in the last 120 ms
-    recentHits=recentHits.filter(t=>simTime-t<0.12);
-
+    for(let s=0;s<SUBSTEPS;s++) fdtdStep();
     draw();
     requestAnimationFrame(frame);
   }
 
+  // Map the pressure field to colour: teal for compression, amber for rarefaction,
+  // magnitude by |p|. This is the raw field — the cone appears because it is there.
   function draw(){
-    if(trailsOn){ ctx.fillStyle='rgba(10,20,24,0.28)'; ctx.fillRect(0,0,W,H); }
-    else { ctx.fillStyle='#0a1418'; ctx.fillRect(0,0,W,H); }
+    const data=img.data, glow=glowOn?1.35:1.0, scale=4.5*glow;
+    for(let k=0,px=0;k<GW*GH;k++,px+=4){
+      const v=p[k]*scale;
+      const mag=Math.min(1,Math.abs(v));
+      if(v>=0){ data[px]=63*mag+10; data[px+1]=214*mag+20; data[px+2]=196*mag+24; }
+      else    { data[px]=255*mag+10; data[px+1]=179*mag+20; data[px+2]=71*mag+24; }
+      data[px+3]=255;
+    }
+    offCtx.putImageData(img,0,0);
+    ctx.drawImage(off,0,0,GW,GH,0,0,W,H);
 
-    // baseline path
-    ctx.strokeStyle='rgba(28,51,60,0.9)'; ctx.lineWidth=1; ctx.setLineDash([4,8]);
+    // baseline path guide
+    ctx.strokeStyle='rgba(140,190,185,0.25)'; ctx.lineWidth=1; ctx.setLineDash([4,8]);
     ctx.beginPath();
-    if(mode==='h'){ ctx.moveTo(0,source.y); ctx.lineTo(W,source.y); }
-    else          { ctx.moveTo(source.x,0); ctx.lineTo(source.x,H); }
+    if(mode==='h'){ ctx.moveTo(0,src.y/GH*H); ctx.lineTo(W,src.y/GH*H); }
+    else          { ctx.moveTo(src.x/GW*W,0); ctx.lineTo(src.x/GW*W,H); }
     ctx.stroke(); ctx.setLineDash([]);
 
-    for(const w of wavefronts){
-      const age=simTime-w.tEmit, rad=WAVE_SPEED*age, fade=Math.max(0,1-age/maxAge);
-      ctx.beginPath(); ctx.arc(w.x,w.y,rad,0,Math.PI*2);
-      ctx.strokeStyle=`rgba(63,214,196,${0.06+0.30*fade})`; ctx.lineWidth=1.2; ctx.stroke();
-    }
-
-    // Mach cone: the shock envelope tangent to every ring. Bare circles only make
-    // the pile-up obvious at exactly Mach 1 (where it collapses to a cusp); above
-    // Mach 1 the eye needs the tangent lines drawn explicitly. Half-angle μ=asin(1/M),
-    // apex at the source, trailing backward along −travel. Opacity ramps in over
-    // Mach 1.00→1.15 so the transonic→supersonic transition reads as a smooth reveal
-    // instead of a wall snapping on at exactly Mach 1.
-    if(mach>=1){
-      const coneAlpha=Math.min(1,Math.max(0,(mach-1)/0.15));
-      if(coneAlpha>0){
-        const mu=Math.asin(1/mach), len=Math.hypot(W,H);
-        ctx.save();
-        ctx.translate(source.x,source.y); ctx.rotate(Math.atan2(dir.y,dir.x));
-        ctx.strokeStyle=`rgba(255,179,71,${(0.75*coneAlpha).toFixed(3)})`; ctx.lineWidth=2;
-        ctx.beginPath();
-        ctx.moveTo(0,0); ctx.lineTo(-Math.cos(mu)*len, Math.sin(mu)*len);
-        ctx.moveTo(0,0); ctx.lineTo(-Math.cos(mu)*len,-Math.sin(mu)*len);
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
     const supersonic=mach>1;
+    // listener
     ctx.beginPath(); ctx.arc(listener.x,listener.y,7,0,Math.PI*2);
     ctx.fillStyle=supersonic?'#ffb347':'#3fd6c4'; ctx.fill();
     ctx.beginPath(); ctx.arc(listener.x,listener.y,12,0,Math.PI*2);
-    ctx.strokeStyle=supersonic?'rgba(255,179,71,0.4)':'rgba(63,214,196,0.4)'; ctx.lineWidth=1.5; ctx.stroke();
-    ctx.font='10px monospace'; ctx.fillStyle='#8fb3b0'; ctx.textAlign='center';
+    ctx.strokeStyle=supersonic?'rgba(255,179,71,0.5)':'rgba(63,214,196,0.5)'; ctx.lineWidth=1.5; ctx.stroke();
+    ctx.font='10px monospace'; ctx.fillStyle='#cfe6e3'; ctx.textAlign='center';
     ctx.fillText('LISTENER',listener.x,listener.y+26);
-    if(!listenerCustom){ ctx.fillStyle='rgba(143,179,176,0.55)'; }
 
-    // source craft, pointed along travel
-    ctx.save(); ctx.translate(source.x,source.y); ctx.rotate(Math.atan2(dir.y,dir.x));
+    // source craft
+    ctx.save(); ctx.translate(src.x/GW*W,src.y/GH*H); ctx.rotate(Math.atan2(dir.y,dir.x));
     ctx.beginPath(); ctx.moveTo(10,0); ctx.lineTo(-7,5); ctx.lineTo(-3,0); ctx.lineTo(-7,-5); ctx.closePath();
-    ctx.fillStyle='#e8f4f2'; ctx.fill(); ctx.restore();
+    ctx.fillStyle='#ffffff'; ctx.fill(); ctx.restore();
 
     updateReadout(supersonic);
   }
@@ -253,23 +253,19 @@ function start(config){
   function updateReadout(supersonic){
     const regime=supersonic?'SUPERSONIC':(mach>0.98?'TRANSONIC':'SUBSONIC');
     const cls=supersonic?'sup-r':'sub-r';
-    let coneLine = supersonic
-      ? `<div><span class="k">mach angle </span><span class="v">${(Math.asin(1/mach)*180/Math.PI).toFixed(1)}°</span></div>`
-      : `<div><span class="k">mach angle </span><span class="v">— none —</span></div>`;
-    const pile = recentHits.length;
-    const arrivals = pile ? `${pile}/120ms` : '—';
+    // field level at the listener, as a rough dB relative to the running peak
+    const lvl=probePeak>1e-6?Math.abs(probe)/probePeak:0;
+    const bars='█'.repeat(Math.round(lvl*10)).padEnd(10,'·');
     readout.innerHTML=
       `<div class="regime ${cls}">${regime}</div>`+
-      `<div><span class="k">source  </span><span class="v">${(mach*WAVE_SPEED).toFixed(0)} px/s</span></div>`+
-      `<div><span class="k">waves   </span><span class="v">${WAVE_SPEED} px/s</span></div>`+
-      `<div><span class="k">spawn   </span><span class="v">${rate}/s</span></div>`+
-      coneLine+
-      `<div><span class="k">rings    </span><span class="v">${wavefronts.length}</span></div>`+
-      `<div><span class="k">arrivals </span><span class="v">${arrivals}</span></div>`;
+      `<div><span class="k">solver  </span><span class="v">FDTD ${GW}×${GH}</span></div>`+
+      `<div><span class="k">source  </span><span class="v">${(mach*WAVE_CELLS).toFixed(2)} cell/step</span></div>`+
+      `<div><span class="k">waves   </span><span class="v">${WAVE_CELLS.toFixed(2)} cell/step</span></div>`+
+      `<div><span class="k">steps   </span><span class="v">${(SUBSTEPS*60)}/s</span></div>`+
+      `<div><span class="k">field   </span><span class="v">${bars}</span></div>`;
   }
 
-  // Click a readout number to type an exact value. Commits on Enter/blur,
-  // cancels on Escape, and clamps to the slider's own min/max.
+  // Click a readout number to type an exact value.
   function makeEditable(display, slider){
     display.classList.add('editable');
     display.addEventListener('click',()=>{
@@ -288,7 +284,7 @@ function start(config){
         if(isNaN(v)){ display.textContent=prev; return; }
         v=Math.min(max,Math.max(min,v));
         slider.value=v;
-        slider.dispatchEvent(new Event('input',{bubbles:true}));  // repaints the label
+        slider.dispatchEvent(new Event('input',{bubbles:true}));
       };
       input.addEventListener('blur',commit);
       input.addEventListener('keydown',(e)=>{
@@ -302,12 +298,14 @@ function start(config){
     mach=parseFloat(machSlider.value);
     machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
   });
-  rateSlider.addEventListener('input',()=>{
-    rate=parseInt(rateSlider.value); emitInterval=1/rate; rateVal.textContent=rate+'/s';
+  freqSlider.addEventListener('input',()=>{
+    pitch=parseInt(freqSlider.value); freqVal.textContent=pitch+'';
   });
-  reachSlider.addEventListener('input',()=>{
-    reach=parseInt(reachSlider.value); maxAge=reach/WAVE_SPEED; reachVal.textContent=reach+'px';
+  dampSlider.addEventListener('input',()=>{
+    absorb=parseInt(dampSlider.value); dampVal.textContent=absorb+'%';
+    allocGrid();                         // rebuild the sponge with the new strength
   });
+
   const ICON={
     play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
     pause:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>',
@@ -332,9 +330,8 @@ function start(config){
   });
   voiceBtns.forEach(btn=>{
     btn.addEventListener('click',()=>{
-      soundKind=btn.dataset.sound;
+      soundKind=btn.dataset.sound;                 // shapes source amplitude in sourceStep()
       voiceBtns.forEach(b=>b.classList.toggle('on',b===btn));
-      if(actx) pingBuf=makePingBuffer(soundKind);   // swap the live voice
     });
   });
   axisBtn.addEventListener('click',()=>{
@@ -343,35 +340,32 @@ function start(config){
     reset();
   });
   trailsBtn.addEventListener('click',()=>{
-    trailsOn=!trailsOn; trailsBtn.textContent='Trails: '+(trailsOn?'on':'off'); trailsBtn.classList.toggle('on',trailsOn);
+    glowOn=!glowOn; trailsBtn.textContent='Glow: '+(glowOn?'on':'off'); trailsBtn.classList.toggle('on',glowOn);
   });
   resetBtn.innerHTML=ICON.reset; resetBtn.title='Reset';
   resetBtn.addEventListener('click',reset);
 
-  // ---- drag the observer (mouse + touch, unified pointer events) ----
+  // ---- drag the listener ----
   function pointerPos(e){
     const r=canvas.getBoundingClientRect();
     return { x:e.clientX-r.left, y:e.clientY-r.top };
   }
-  const LISTENER_HIT=18;                        // px grab radius around the listener
+  const LISTENER_HIT=18;
   let grabOffset={x:0,y:0};
-  function overListener(p){ return Math.hypot(p.x-listener.x,p.y-listener.y)<=LISTENER_HIT; }
+  function overListener(pt){ return Math.hypot(pt.x-listener.x,pt.y-listener.y)<=LISTENER_HIT; }
   function grab(e){
-    const p=pointerPos(e);
-    if(!overListener(p)) return;                // must actually grab the listener
+    const pt=pointerPos(e);
+    if(!overListener(pt)) return;
     dragging=true; listenerCustom=true; canvas.classList.add('grabbing');
-    grabOffset.x=listener.x-p.x; grabOffset.y=listener.y-p.y;   // drag from where you grabbed
+    grabOffset.x=listener.x-pt.x; grabOffset.y=listener.y-pt.y;
     if(canvas.setPointerCapture && e.pointerId!=null) canvas.setPointerCapture(e.pointerId);
     e.preventDefault();
   }
   function moveP(e){
-    const p=pointerPos(e);
-    if(!dragging){
-      canvas.style.cursor = overListener(p) ? 'grab' : 'default';   // hint when hovering it
-      return;
-    }
-    listener.x=Math.max(0,Math.min(W,p.x+grabOffset.x));
-    listener.y=Math.max(0,Math.min(H,p.y+grabOffset.y));
+    const pt=pointerPos(e);
+    if(!dragging){ canvas.style.cursor = overListener(pt) ? 'grab' : 'default'; return; }
+    listener.x=Math.max(0,Math.min(W,pt.x+grabOffset.x));
+    listener.y=Math.max(0,Math.min(H,pt.y+grabOffset.y));
     e.preventDefault();
   }
   function release(){ dragging=false; canvas.classList.remove('grabbing'); }
@@ -381,19 +375,19 @@ function start(config){
   canvas.addEventListener('pointercancel',release);
 
   // reflect initial control state
-  trailsBtn.textContent='Trails: '+(trailsOn?'on':'off'); trailsBtn.classList.toggle('on',trailsOn);
+  trailsBtn.textContent='Glow: '+(glowOn?'on':'off'); trailsBtn.classList.toggle('on',glowOn);
   axisBtn.textContent='Axis: '+(mode==='h'?'Horiz':'Vert');
 
   makeEditable(machVal, machSlider);
-  makeEditable(rateVal, rateSlider);
-  makeEditable(reachVal, reachSlider);
+  makeEditable(freqVal, freqSlider);
+  makeEditable(dampVal, dampSlider);
   updatePlayIcon(); updateSoundIcon();
   voiceBtns.forEach(b=>b.classList.toggle('on',b.dataset.sound===soundKind));
 
   resize(); reset();
   machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);
-  rateVal.textContent=rate+'/s';
-  reachVal.textContent=reach+'px';
+  freqVal.textContent=pitch+'';
+  dampVal.textContent=absorb+'%';
   requestAnimationFrame(frame);
 }
 
