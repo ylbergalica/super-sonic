@@ -15,10 +15,12 @@ const SIM_CONFIG = {
   waveSpeed: 150, // px/s — ring expansion speed ("speed of sound" in the sim)
   maxAge: 7.0, // s before a wavefront ring is culled
   defaults: {
-    mach: 0.7, // starting Mach number
+    mach: 0.5, // starting Mach number
     rate: 15, // wavefronts spawned per second
     mode: 'h', // 'h' horizontal travel, 'v' vertical
-    trails: true
+    trails: true,
+    paused: true, // start paused
+    sound: true // start with sound enabled
   },
   limits: {
     mach: { min: 0.3, max: 2.6, step: 0.01 },

@@ -4,7 +4,7 @@
 const FALLBACK_CONFIG = {
   waveSpeed: 150,
   maxAge: 7.0,
-  defaults: { mach: 0.7, rate: 15, mode: 'h', trails: true },
+  defaults: { mach: 0.5, rate: 15, mode: 'h', trails: true, paused: true, sound: true },
   limits: {
     mach: { min: 0.3, max: 2.6, step: 0.01 },
     rate: { min: 2, max: 45, step: 1 }
@@ -43,7 +43,7 @@ function start(config){
   let rate=parseInt(rateSlider.value);     // circles per second
   let emitInterval=1/rate;
   let mode=config.defaults.mode;           // 'h' horizontal, 'v' vertical
-  let playing=true, soundOn=false, trailsOn=config.defaults.trails;
+  let playing=!config.defaults.paused, soundOn=config.defaults.sound, trailsOn=config.defaults.trails;
 
   let W=0,H=0,DPR=1;
   let source={x:0,y:0}, listener={x:0,y:0}, dir={x:1,y:0};
