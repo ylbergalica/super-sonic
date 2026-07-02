@@ -247,12 +247,27 @@ function start(config){
   rateSlider.addEventListener('input',()=>{
     rate=parseInt(rateSlider.value); emitInterval=1/rate; rateVal.textContent=rate+'/s';
   });
+  const ICON={
+    play:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+    pause:'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>',
+    reset:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6V3L8 7l4 4V8a4 4 0 1 1-4 4H6a6 6 0 1 0 6-6z"/></svg>',
+    soundOn:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M15.5 8.5a4 4 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+    soundOff:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>'
+  };
+  function updatePlayIcon(){
+    playBtn.innerHTML=playing?ICON.pause:ICON.play;
+    playBtn.classList.toggle('on',playing); playBtn.title=playing?'Pause':'Play';
+  }
+  function updateSoundIcon(){
+    soundBtn.innerHTML=soundOn?ICON.soundOn:ICON.soundOff;
+    soundBtn.classList.toggle('on',soundOn); soundBtn.title=soundOn?'Sound on':'Sound off';
+  }
+
   playBtn.addEventListener('click',()=>{
-    playing=!playing; playBtn.textContent=playing?'Pause':'Play'; playBtn.classList.toggle('on',playing);
+    playing=!playing; if(playing && soundOn) ensureAudio(); updatePlayIcon();
   });
   soundBtn.addEventListener('click',()=>{
-    soundOn=!soundOn; if(soundOn) ensureAudio();
-    soundBtn.textContent='Sound: '+(soundOn?'on':'off'); soundBtn.classList.toggle('on',soundOn);
+    soundOn=!soundOn; if(soundOn) ensureAudio(); updateSoundIcon();
   });
   axisBtn.addEventListener('click',()=>{
     mode = mode==='h' ? 'v' : 'h';
@@ -262,6 +277,7 @@ function start(config){
   trailsBtn.addEventListener('click',()=>{
     trailsOn=!trailsOn; trailsBtn.textContent='Trails: '+(trailsOn?'on':'off'); trailsBtn.classList.toggle('on',trailsOn);
   });
+  resetBtn.innerHTML=ICON.reset; resetBtn.title='Reset';
   resetBtn.addEventListener('click',reset);
 
   // ---- drag the observer (mouse + touch, unified pointer events) ----
@@ -302,6 +318,7 @@ function start(config){
 
   makeEditable(machVal, machSlider);
   makeEditable(rateVal, rateSlider);
+  updatePlayIcon(); updateSoundIcon();
 
   resize(); reset();
   machVal.textContent=mach.toFixed(2); machVal.classList.toggle('sup',mach>1);

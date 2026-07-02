@@ -27,6 +27,16 @@ canvas.grabbing{cursor:grabbing}
   letter-spacing:.05em;pointer-events:none;text-shadow:0 0 8px var(--ink);
 }
 .readout .k{color:var(--calmdim)} .readout .v{color:var(--textbright)}
+.canvas-ctrls{position:absolute;left:12px;bottom:12px;display:flex;gap:8px;z-index:2}
+.iconbtn{
+  width:40px;height:40px;padding:0;display:flex;align-items:center;justify-content:center;
+  border:1px solid var(--line);border-radius:8px;background:rgba(15,30,36,0.72);
+  color:var(--text);cursor:pointer;transition:.15s;-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
+}
+.iconbtn svg{width:20px;height:20px;fill:currentColor;display:block}
+.iconbtn:hover{border-color:var(--calmdim);color:var(--calm)}
+.iconbtn.on{border-color:var(--calm);color:var(--calm);background:rgba(63,214,196,.12)}
+.iconbtn:focus-visible{outline:2px solid var(--calm);outline-offset:2px}
 .regime{font-size:12px;letter-spacing:.14em;text-transform:uppercase;font-weight:600;margin-bottom:4px}
 .regime.sub-r{color:var(--calm)} .regime.sup-r{color:var(--boom)}
 .controls{
