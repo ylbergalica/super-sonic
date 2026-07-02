@@ -57,7 +57,7 @@ canvas.grabbing{cursor:grabbing}
 }
 input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:3px;border-radius:2px;outline:none}
 #mach{background:linear-gradient(90deg,var(--calmdim) 0 38.5%,var(--boom) 38.5% 100%)}
-#rate{background:var(--calmdim)}
+#rate,#reach{background:var(--calmdim)}
 input[type=range]::-webkit-slider-thumb{
   -webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:var(--textbright);
   border:3px solid var(--ink);cursor:pointer;box-shadow:0 0 0 1px var(--line);
